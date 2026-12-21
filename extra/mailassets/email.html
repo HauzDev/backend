@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="supported-color-schemes" content="dark">
+<title>{{.Subject}}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#121110;color:#f4efe9;font-family:Inter,ui-sans-serif,system-ui,-apple-system,'Segoe UI',Roboto,Arial,sans-serif;">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0;">{{.Title}}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#121110" style="background-color:#121110;">
+<tr><td align="center" style="padding:32px 16px;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:520px;">
+    <tr><td style="padding:0 4px 20px;">
+      <table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+        <td style="padding-right:10px;"><img src="cid:{{.LogoID}}" width="36" height="36" alt="" style="display:block;border:0;border-radius:8px;"></td>
+        <td style="font-size:18px;font-weight:700;color:#f4efe9;">Hauz.dev</td>
+      </tr></table>
+    </td></tr>
+    <tr><td bgcolor="#1c1a18" style="background-color:#1c1a18;border:1px solid #2f2b27;border-radius:16px;padding:32px 28px;">
+      <h1 style="margin:0 0 16px;font-size:21px;line-height:1.25;letter-spacing:-0.015em;color:#f4efe9;">{{.Title}}</h1>
+      {{range .Paragraphs}}<p style="margin:0 0 14px;font-size:15px;line-height:1.6;color:#f4efe9;overflow-wrap:anywhere;">{{.}}</p>
+      {{end}}{{range .Items}}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 12px;"><tr>
+        <td bgcolor="#242120" style="background-color:#242120;border:1px solid #2f2b27;border-radius:12px;padding:14px 16px;">
+          <a href="{{.URL}}" style="font-size:15px;font-weight:600;line-height:1.4;color:#f4efe9;text-decoration:none;overflow-wrap:anywhere;">{{.Title}}</a>
+          <p style="margin:6px 0 0;font-size:13px;line-height:1.5;color:#9c9389;overflow-wrap:anywhere;">{{.Text}}</p>
+        </td>
+      </tr></table>
+      {{end}}{{if .ActionURL}}<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:24px 0;"><tr>
+        <td bgcolor="#ff7a2f" style="background-color:#ff7a2f;border-radius:10px;">
+          <a href="{{.ActionURL}}" style="display:inline-block;padding:12px 22px;font-size:15px;font-weight:600;color:#1d0d02;text-decoration:none;">{{.ActionLabel}}</a>
+        </td>
+      </tr></table>
+      <p style="margin:0 0 6px;font-size:13px;line-height:1.5;color:#9c9389;">Se o botão não funcionar, copie e cole este endereço no navegador:</p>
+      <p style="margin:0 0 14px;font-size:13px;line-height:1.5;word-break:break-all;"><a href="{{.ActionURL}}" style="color:#ffa46b;text-decoration:underline;">{{.ActionURL}}</a></p>
+      {{end}}{{if .Note}}<p style="margin:20px 0 0;padding-top:16px;border-top:1px solid #2f2b27;font-size:13px;line-height:1.5;color:#9c9389;">{{.Note}}</p>{{end}}
+    </td></tr>
+    <tr><td style="padding:20px 4px 0;font-size:12px;line-height:1.5;color:#8f867c;">Hauz.dev · a casa de quem constrói{{if .UnsubscribeURL}}<br><a href="{{.UnsubscribeURL}}" style="display:inline-block;margin-top:12px;padding:8px 16px;border:1px solid #2f2b27;border-radius:8px;font-size:13px;font-weight:600;color:#ffa46b;text-decoration:none;">Desinscrever</a>{{end}}</td></tr>
+  </table>
+</td></tr>
+</table>
+</body>
+</html>

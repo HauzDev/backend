@@ -1,0 +1,19 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "theme": "mint",
+  "name": "Hauz Apps",
+  "colors": { "primary": "#4F46E5" },
+  "navigation": {
+    "groups": [
+      { "group": "Começando", "pages": ["index", "authentication", "errors", "objects", "gateway"] },
+      { "group": "Comunidades", "pages": [
+        "communities/list", "communities/search",
+        "communities/[name]/overview", "communities/[name]/channels", "communities/[name]/roles",
+        "communities/[name]/members", "communities/[name]/moderation", "communities/[name]/rules",
+        "communities/[name]/feed", "communities/[name]/apps"
+      ] },
+      { "group": "Conteúdo", "pages": ["posts", "events", "feed", "search", "top", "media"] },
+      { "group": "Perfis e conta", "pages": ["profiles", "user/profile", "user/me"] }
+    ]
+  }
+}

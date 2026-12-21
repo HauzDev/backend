@@ -1,0 +1,1578 @@
+==========================================================================
+                          DOCUMENTAÇÃO DA API HAUZ
+==========================================================================
+
+Base: /api/v1          Ex.: POST https://[DOMAIN]/api/v1/user/account/login
+Corpo das requisições e respostas: JSON (Content-Type: application/json).
+
+Índice
+  1. Padrões (autenticação, erros, captcha, OTP/passkey, organizações, paginação, IDs)
+  2. Objetos comuns (Perfil, Postagem, Fragmento, Comunidade, ...)
+  3. Rotas
+     3.1 Conta (registro, login, passkey, OAuth2)
+     3.2 Conta logada (/user/me): privacidade, e-mail, senha, notificações, OTP, passkeys
+     3.3 Sessões
+     3.4 Verificações (captcha, OTP, passkey)
+     3.5 Meu perfil (/user/profile)
+     3.6 Outros perfis (/profiles/[username])
+     3.7 Postagens, comentários, curtidas, enquetes
+     3.8 Eventos
+     3.9 Integração com o GitHub
+     3.10 Organizações
+     3.11 Comunidades
+     3.12 Moderação da plataforma
+     3.13 Denúncias, bloqueios, histórico e exclusão de conta
+  3.14 Interesses (telemetria)
+  3.15 Hauz como provedor OAuth2 (apps de terceiros)
+  4. Configuração do servidor (variáveis de ambiente)
+
+
+--------------------------------------------------------------------------
+                               1. PADRÕES
+--------------------------------------------------------------------------
+
+//
+//              Autenticação
+//
+O login define o cookie HttpOnly "token". Todas as rotas que exigem conta leem esse cookie;
+no navegador, envie as requisições com credentials: "include".
+Sem login válido, a rota responde o erro 1.
+
+//
+//              IDs
+//
+IDs são números inteiros de 64 bits (snowflake) e já passam de Number.MAX_SAFE_INTEGER (2^53).
+Em JavaScript, leia o JSON com um parser que preserve inteiros grandes (ex.: json-bigint) ou
+trate os IDs como texto; JSON.parse comum arredonda os últimos dígitos.
+
+//
+//              Erros
+//
+Todo erro tem este formato:
+{
+    "code": 5,                            // Código do erro (tabela abaixo)
+    "message": "texto",                   // Opcional, mensagem para o usuário
+    "timestamp": "2026-12-13T18:30:00Z"   // Momento do erro (UTC, RFC 3339)
+}
+
+Códigos gerais (podem aparecer em qualquer rota):
+  1  - Precisa de login
+  2  - Precisa de captcha (vem com "req_id", ver "Captcha" abaixo)
+  3  - Precisa de OTP/passkey (vem com "req_id", "options" e talvez "passkey_options", ver abaixo)
+  4  - Ratelimit (vem com o campo numérico "end_at", ver "Ratelimit" abaixo)
+  5  - Argumentos faltando ou inválidos
+  6  - Erro inesperado no servidor
+  7  - Precisa ter um perfil criado
+  8  - Organização inválida, inexistente ou sem acesso
+  9  - Comunidade inválida, inexistente ou sem acesso
+  10 - Bloqueado pela automoderação
+  11 - Postagem não existe ou você não pode vê-la
+  12 - Sem permissão da plataforma
+  13 - Sem permissão da organização
+  14 - Sem permissão da comunidade
+  15 - Conta suspensa ou banida
+  16 - O convite da conta foi revogado: entre com e-mail, senha e um novo "invite_code"
+  17 - Sem permissão de moderação da plataforma
+  18 - Organização ou comunidade suspensa
+  19 - E-mail não verificado (login por passkey ou OAuth2)
+
+Cada rota pode ter códigos próprios a partir de 1001. O mesmo número significa coisas diferentes
+em rotas diferentes: consulte sempre a rota.
+
+//
+//              Ratelimit (erro 4)
+//
+Toda rota tem limite de requisições. Ao passar dele, a rota responde HTTP 429:
+   { "code": 4, "end_at": 1797208212000, "timestamp": "..." }
+"end_at" é quando a próxima requisição volta a ser aceita (Unix em milissegundos). O mesmo
+tempo, em segundos, vem no cabeçalho Retry-After. Os limites usam janela deslizante e valem em
+três níveis ao mesmo tempo:
+  - Global: total por IP e por sessão, somando todas as rotas.
+  - Grupo: total abaixo de um prefixo (ex.: tudo em /communities).
+  - Rota: cada rota tem o seu; algumas dividem a cota (ex.: curtir/mudar/remover curtida,
+    criar/citar postagem, seguir/deixar de seguir, entrar/sair de comunidade).
+Com login, os limites contam por sessão; sem login (ou nas rotas de login, registro e
+verificação), por IP. Os valores ficam em routes/ratelimits.go e podem mudar sem aviso: use
+"end_at"/Retry-After em vez de fixar números no cliente.
+
+//
+//              Captcha (erro 2)
+//
+Usa Cloudflare Turnstile. Só fica ativo se o servidor tiver TURNSTILE_SECRET_KEY.
+Hoje é pedido em: POST /user/account/register e POST /user/account/login.
+
+1. A rota responde HTTP 403:
+   { "code": 2, "req_id": "q1W2e3R4...", "timestamp": "..." }
+2. O cliente mostra o widget do Turnstile e envia o token dele:
+   POST /captcha/verify { "req_id": "q1W2e3R4...", "token": "<cf-turnstile-response>" }
+3. A resposta de /captcha/verify é a resposta da rota original (sucesso ou erro dela),
+   inclusive cookies. Ex.: no login pode vir LOGGED_IN ou ainda o erro 3.
+
+App Android: usa Google Play Integrity API em vez do Turnstile. Mesmo fluxo, mas o passo 2 é
+   POST /captcha/verify { "req_id": "...", "provider": "play_integrity", "token": "<integrity token>" }
+com o token pedido ao Play Integrity (Standard/Classic) usando nonce = base64url sem padding de
+sha256(req_id). O servidor confere pacote, nonce, idade (5 min), PLAY_RECOGNIZED e MEETS_DEVICE_INTEGRITY.
+
+O req_id vale por 10 minutos, é de uso único e é descartado após 5 tentativas erradas.
+
+//
+//              OTP / Passkey (erro 3)
+//
+Pedido quando a conta tem OTP ativo e/ou alguma passkey, em: login (e-mail/senha e OAuth2),
+PATCH /user/me/email, PATCH /user/me/password, POST /user/me/otp/renew, DELETE /user/me/otp,
+POST /user/me/passkeys (etapa 1) e DELETE /user/me/passkeys/[id].
+Contas sem OTP e sem passkey nunca recebem o erro 3.
+
+1. A rota responde HTTP 403:
+   {
+       "code": 3,
+       "req_id": "a8Kd02...",
+       "options": ["otp", "passkey"],          // Métodos aceitos para este pedido
+       "passkey_options": { "publicKey": {...} }, // Só se "passkey" estiver em options: passe para navigator.credentials.get()
+       "timestamp": "..."
+   }
+2. O cliente conclui com UM dos métodos:
+   POST /user/me/otp/verify     { "req_id": "a8Kd02...", "code": "123456" }
+   POST /user/me/passkey/verify { "req_id": "a8Kd02...", "credential": <resultado de navigator.credentials.get()> }
+3. A resposta da verificação é a resposta da rota original.
+
+   Código de recuperação do OTP: POST /user/me/otp/verify { "req_id": "...", "recovery_code": "abcdef-ghjkmn" }
+   (em vez de "code"). Só vale em: login, POST /user/account/password/reset, DELETE /user/me/otp e
+   POST /user/me/otp/recovery-codes; nos demais pedidos responde 400 (1001). Cada código vale uma vez.
+
+Pedidos feitos por uma conta logada (tudo menos o login) só podem ser verificados pela mesma conta.
+O req_id vale por 10 minutos, é de uso único e é descartado após 5 tentativas erradas.
+
+//
+//              Agir como organização
+//
+Muitas rotas aceitam "organization_id": no body (POST/PATCH/DELETE) ou na query (GET).
+Com ele, a ação é feita pelo perfil da organização, e o usuário precisa ser membro e, quando
+indicado na rota, ter a permissão da organização. Sem ele, a ação é feita pelo seu perfil.
+
+//
+//              Comunidades
+//
+Para postar dentro de uma comunidade, envie "community" (nome) e, se quiser, "channel_id" no body.
+
+//
+//              Paginação
+//
+Rotas de lista novas aceitam na query: page (a partir de 0, padrão 0) e limit (padrão 20, máximo 100).
+
+//
+//              Sucesso
+//
+Não há um envelope único. Os formatos usados são:
+  - O próprio objeto ou uma lista (ex.: GET /posts/[id], GET /communities)
+  - Um objeto com uma chave (ex.: { "post": {...} })
+  - Mensagem de status: { "success": true, "message_code": "LOGGED_IN", "message": "" }
+  - HTTP 204, sem body
+Cada rota abaixo mostra o seu.
+
+
+--------------------------------------------------------------------------
+                           2. OBJETOS COMUNS
+--------------------------------------------------------------------------
+
+Perfil (de usuário ou organização; o id interno não é exposto)
+{
+    "name": "Maria Souza",              // Ausente se não tiver
+    "username": "maria_dev",
+    "bio": "Backend e café",
+    "pronoun": "ela/dela",
+    "is_private": false,
+    "comments_from": "EVERYONE",        // EVERYONE | FOLLOWERS | FRIENDS | BEST_FRIENDS | NOBODY
+    "hide_follow_relations": false,
+    "acknowledgments_from": "FRIENDS",  // FRIENDS | BEST_FRIENDS | NOBODY
+    "acknowledgment_comments_from": "FRIENDS",
+    "created_at": "2026-11-02T14:00:00Z",
+    "updated_at": "2026-12-01T09:12:44Z"
+}
+Amigos = perfis que se seguem mutuamente. Melhores amigos = amigos que se marcaram como melhor amigo
+um ao outro.
+
+Postagem
+{
+    "id": 291034857736212480,
+    "title": "Lançamos!",                 // Ausente se não tiver
+    "type": "POST",                       // POST | REPOST | QUOTE | EVENT | GITHUB
+    "fragments": [ Fragmento, ... ],
+    "parent_id": 291034000000000000,      // Comentário, repost ou citação: postagem pai
+    "author": Perfil,
+    "community": Comunidade,              // Só em postagens de comunidade
+    "community_channel": Canal,           // Só em postagens de canal
+    "score": 3,                          // upvotes - downvotes (pode ser negativo)
+    "my_vote": "UPVOTE",                 // UPVOTE | DOWNVOTE; ausente se você não votou
+    "created_at": "2026-12-10T12:00:00Z",
+    "updated_at": "2026-12-10T12:00:00Z"
+}
+
+Fragmento (os campos dependem do "type")
+  TEXT  { "id": 1, "type": "TEXT", "content": "Olá!" }
+  POLL  {
+            "id": 2, "type": "POLL", "title": "Qual linguagem?",
+            "ends_at": "2026-12-20T12:00:00Z",
+            "options": [ { "id": 10, "option": "Go", "votes": 12, "created_at": "..." }, ... ],
+            "my_vote": 10      // Opção em que você votou, se votou
+        }
+        "votes" só aparece se você já votou, se é o autor ou se a enquete acabou.
+  EVENT {
+            "id": 3, "type": "EVENT", "title": "Meetup de Go",
+            "content": "Descrição do evento",
+            "starts_at": "2027-01-15T22:00:00Z",
+            "location": "Online",
+            "attendees": 42    // Número de inscritos
+        }
+  IMAGE ainda não é aceito (responde o erro de dados inválidos).
+
+Comunidade
+{ "name": "golang", "description": "Tudo sobre Go", "visibility": "PUBLIC" }   // PUBLIC | AUTHED | PRIVATE
+
+Membro de comunidade
+{ "profile": Perfil, "roles": ["123", "456"], "joined_at": "...", "muted_until": "...", "muted_remaining_seconds": 540 }
+  muted_until e muted_remaining_seconds só aparecem na listagem para quem tem permissão de gerenciar membros e o membro está mutado.
+
+Canal
+{ "id": 77, "type": 1, "name": "geral", "parent_id": 70, "permissions": 1023, "position": 291... }
+type: 1 = fórum, 2 = categoria. "permissions" são as permissões efetivas do perfil atual no canal.
+
+Cargo de comunidade
+{ "id": 55, "name": "Moderador", "position": 10, "permissions": 2064, "color": 16711680 }
+
+Permissões de comunidade (máscara de bits)
+  1<<0 Admin · 1<<1 Postar · 1<<2 Comentar · 1<<3 Ver postagens · 1<<4 Apagar postagens de outros
+  1<<5 Fixar · 1<<6 Gerenciar comunidade · 1<<7 Gerenciar cargos · 1<<8 Ver canais
+  1<<9 Gerenciar canais · 1<<10 Ver auditoria · 1<<11 Gerenciar membros (ban/kick/mute)
+  1<<12 Gerenciar eventos
+
+Permissões de organização (máscara de bits)
+  1<<0 Admin · 1<<1 Editar perfil · 1<<2 Editar username · 1<<3 Postar · 1<<4 Editar postagens de outros
+  1<<5 Apagar postagens de outros · 1<<6 Fixar · 1<<7 Curtir · 1<<8 Votar em enquetes · 1<<9 Seguir
+  1<<10 Amizades · 1<<11 Aprovar reconhecimentos · 1<<12 Enviar reconhecimentos · 1<<13 Gerenciar membros
+  1<<14 Gerenciar cargos · 1<<15 Ver auditoria
+
+Notificação
+{
+    "id": 300111,
+    "type": "COMMENT",   // FOLLOW | FOLLOW_REQUEST | FOLLOW_ACCEPTED | BEST_FRIEND | COMMENT | MENTION | LIKE | REPOST | QUOTE |
+                         // POLL_VOTE | ACKNOWLEDGMENT | ACKNOWLEDGMENT_APPROVED | ACKNOWLEDGMENT_COMMENT | EVENT_REMINDER | EVENT_STARTED | EVENT_UPDATED | EVENT_ATTENDEE | INVITE_RECEIVED |
+                         // ORGANIZATION_INVITE | ORGANIZATION_MEMBER | ORGANIZATION_MEMBERSHIP | COMMUNITY_MEMBER | COMMUNITY_REQUEST | COMMUNITY_ROLE | COMMUNITY_MODERATION | MODERATION
+    "actor": Perfil,            // Quem causou, se houver (votos em enquete e moderação não dizem quem)
+    "post_id": 291034857736212480,
+    // Conforme o tipo: action, reason, note, status, username, verification, acknowledgment_id, event_id,
+    // title, starts_at, starts_at_changed, quantity, organization_id, community (nome)
+    "read_at": null,
+    "created_at": "..."
+}
+
+Reconhecimento
+{
+    "id": 8812,
+    "sender_id": 0, "receiver_id": 0,   // IDs internos de perfil, use "sender"
+    "sender": Perfil,
+    "message": "Me ajudou muito no projeto!",
+    "is_approved": true,
+    "created_at": "...",
+    "comments": [ { "id": 9001, "author": Perfil, "content": "Concordo!", "created_at": "..." } ]
+}
+
+XP
+{
+    "xp": 1340,
+    "level": 4,
+    "level_xp": 1000,          // XP total em que o nível atual começa
+    "next_level_xp": 1500,     // XP total do próximo nível
+    "breakdown": { "posts": 400, "comments": 90, "upvotes": 520, "downvotes": -20, "followers": 250, "acknowledgments": 100 }
+}
+Pontos: postagem 10, comentário 3, UPVOTE recebido 2, DOWNVOTE recebido -1, seguidor 5,
+reconhecimento aprovado 25. O nível N começa em 50 × N × (N + 1) de XP. O XP é recalculado a cada
+consulta (apagar uma postagem tira os pontos dela).
+
+
+--------------------------------------------------------------------------
+                                3. ROTAS
+--------------------------------------------------------------------------
+
+==========================================================================
+3.1 CONTA
+==========================================================================
+
+POST /user/account/register
+Cria uma conta com e-mail. Pode pedir captcha (erro 2).
+Recebe:
+{
+    "email": "voce@dominio.com",
+    "password": "senha da conta",
+    "terms_accepted": true,
+    "invite_code": "código de convite"
+}
+Sucesso (201):
+{ "success": true, "message_code": "CHECK_MAIL", "message": "Conta criada! Confira seu e-mail para continuar." }
+Com EMAIL_VERIFICATION_REQUIRED=false: "message_code": "ACCOUNT_CREATED" (já pode fazer login).
+Erros:
+  1001 - Senha fraca
+  1002 - Já existe conta com esse e-mail
+  1003 - Convite inválido ou já usado
+
+POST /user/account/login
+Login com e-mail e senha. Pode pedir captcha (erro 2) e, se a conta tiver OTP/passkey, verificação (erro 3).
+Recebe:
+{
+    "email": "voce@dominio.com",
+    "password": "senha da conta",
+    "invite_code": "opcional; só se o convite usado na criação da conta foi revogado"
+}
+Sucesso (201): define o cookie "token".
+{ "success": true, "message_code": "LOGGED_IN", "message": "" }
+Erros:
+  1001 - E-mail ou senha incorretos
+  1002 - E-mail ainda não verificado
+  1003 - Precisa de um novo convite
+  1004 - O novo convite é inválido
+
+POST /user/account/email/verify
+Confirma o e-mail com o token do link enviado (EMAIL_VERIFY_URL?token=...). Vale por 24 horas, uso único.
+O link é enviado no cadastro, na troca de e-mail e ao tentar login com a senha certa e o e-mail não
+verificado (no máximo um a cada 5 minutos por endereço).
+Recebe: { "token": "..." }
+Sucesso (200): { "success": true, "message_code": "EMAIL_VERIFIED", "message": "" }
+Erros:
+  1001 - Link inválido, expirado, já usado ou de um e-mail antigo
+
+POST /user/account/email/resend
+Reenvia o link de confirmação. Sempre pede captcha (erro 2, se configurado). Um reenvio por minuto.
+Recebe: { "email": "voce@dominio.com", "password": "..." }
+Sucesso (200): { "success": true, "message_code": "CHECK_MAIL", "message": "" }
+Erros:
+  1001 - E-mail ou senha incorretos (401)
+  1002 - E-mail já verificado (409)
+  1003 - Aguarde um minuto para reenviar (409)
+
+POST /user/account/login/passkey/begin
+Começa o login sem senha com passkey. Recebe: nada.
+Sucesso (200):
+{ "req_id": "Zx81...", "options": { "publicKey": { "challenge": "...", "rpId": "hauz.dev", ... } } }
+Passe "options" para navigator.credentials.get() e envie o resultado para /finish.
+
+POST /user/account/login/passkey/finish
+Recebe:
+{ "req_id": "Zx81...", "credential": <resultado de navigator.credentials.get(), serializado> }
+Sucesso (201): define o cookie "token" (a sessão fica ligada à passkey).
+{ "success": true, "message_code": "LOGGED_IN", "message": "" }
+Erros:
+  1001 - req_id inválido, expirado ou já usado
+  1002 - Credencial inválida ou passkey não cadastrada
+
+GET /user/account/[plataforma]/login
+Login com OAuth2. Plataformas: github, google (só as configuradas no servidor).
+- Sem ?code: redireciona (302) para a página de login da plataforma.
+- Com ?code=...&state=... (a volta da plataforma; o redirect configurado deve chegar nesta rota com esses parâmetros):
+  - Se você estiver logado: vincula a conta da plataforma à sua conta (um aviso vai para o e-mail da conta).
+    Sucesso (200): { "success": true, "message_code": "OAUTH_LINKED", "message": "", "platform": "github" }
+  - Se não estiver logado e a conta da plataforma já estiver vinculada: faz login (pode pedir o erro 3).
+    Sucesso (201): define o cookie "token". { "success": true, "message_code": "LOGGED_IN", "message": "" }
+Erros:
+  1001 - Plataforma não suportada ou não configurada
+  1002 - state inválido ou expirado (refaça o login)
+  1003 - A plataforma recusou o código ou não respondeu
+  1004 - Conta da plataforma não vinculada (faça login com e-mail e repita para vincular)
+  1005 - Conta da plataforma já vinculada a outra conta
+
+POST /user/account/logout
+Encerra a sessão atual e apaga o cookie. Sucesso: 204.
+
+POST /user/account/password/forgot
+Pede o link de nova senha (PASSWORD_RESET_URL?token=...). Pode pedir captcha (erro 2).
+Recebe: { "email": "voce@dominio.com" }
+Sucesso (200): { "success": true, "message_code": "CHECK_MAIL", "message": "" }
+A resposta é a mesma exista a conta ou não. No máximo um e-mail a cada 5 minutos por conta.
+
+POST /user/account/password/reset
+Troca a senha com o token do link (vale por 1 hora, uso único; deixa de valer se a senha mudar).
+Se a conta tiver OTP ou passkey, responde antes o erro 3 (aceita OTP ou código de recuperação) e o link só é
+consumido depois dele. Troca a senha, encerra todas as sessões, remove os logins vinculados (GitHub/Google),
+confirma o e-mail e já abre uma sessão nova (cookie token). OTP e passkeys continuam valendo.
+Recebe: { "token": "...", "new_password": "..." }
+Sucesso (201, com cookie): { "success": true, "message_code": "PASSWORD_CHANGED", "message": "" }
+Conta banida ou sem convite troca a senha, mas recebe 200 sem sessão.
+Erros:
+  1001 - Link inválido, expirado ou já usado
+  1002 - Senha fraca
+
+==========================================================================
+3.2 CONTA LOGADA (/user/me)
+==========================================================================
+
+GET /user/me
+Dados da conta.
+Sucesso (200): { "id": 123, "email": "voce@dominio.com", "email_verified": true, "role": 1, "otp_enabled": false, "username": "maria_dev" }
+"username" é null se a conta ainda não tem perfil.
+
+GET /user/me/invites?page=0&limit=20
+Seus convites. "code" e "code_expires_at" só aparecem enquanto o código vale.
+Sucesso (200): [ { "id": 1, "status": "...", "code": "...", "code_expires_at": "...", "used_by": Perfil, "created_at": "..." } ]
+
+POST /user/me/invites/[id]/code
+Gera o código do convite; se já houver um válido, devolve o mesmo.
+Sucesso: o convite (201 se gerou um código novo, 200 se já existia).
+Erros: 1001 - convite não existe · 1002 - já usado ou revogado
+
+DELETE /user/me/invites/[id]/code
+Revoga o código. Erros: 1001 - não existe · 1002 - já usado ou revogado · 1003 - não há código válido
+
+PATCH /user/me/privacy
+Configurações gerais de privacidade da conta. Envie só o que quer mudar (body vazio devolve o atual).
+Recebe:
+{
+    "allow_organization_invites": true, // Se false, organizações não conseguem te convidar (o convite responde erro 12)
+    "search_engine_indexing": true,     // Informativo para o site: se false, as páginas do seu perfil devem usar noindex
+    "telemetry_post_opens": true,       // Telemetria opcional (ver 3.14): abertura de postagens
+    "telemetry_comment_opens": true,    // Abertura de comentários
+    "telemetry_profile_views": true,    // Visitas a perfis
+    "telemetry_community_views": true,  // Visitas a comunidades
+    "telemetry_activity": true          // Navegação (ver 3.14)
+}
+Sucesso (200):
+{ "allow_organization_invites": false, "search_engine_indexing": true,
+  "telemetry_post_opens": true, "telemetry_comment_opens": true,
+  "telemetry_profile_views": true, "telemetry_community_views": true,
+  "telemetry_activity": true }
+
+PATCH /user/me/notifications
+Um toggle para cada tipo de notificação. Envie só o que quer mudar; sem nada, devolve os atuais.
+"events" é o atalho para event_reminders, event_started e event_updates.
+Avisos de moderação da plataforma (MODERATION) não têm toggle: sempre chegam.
+Recebe:
+{ "likes": false, "events": false }
+Sucesso (200):
+{ "follows": true,
+  "follow_requests": true,
+  "follow_accepted": true,
+  "best_friends": true,
+  "comments": true,
+  "mentions": true,
+  "likes": true,
+  "reposts": true,
+  "quotes": true,
+  "poll_votes": true,
+  "acknowledgments": true,
+  "acknowledgment_approved": true,
+  "acknowledgment_comments": true,
+  "event_reminders": true,
+  "event_started": true,
+  "event_updates": true,
+  "event_attendees": true,
+  "invites": true,
+  "organization_invites": true,
+  "organization_members": true,
+  "organization_membership": true,
+  "community_members": true,
+  "community_requests": true,
+  "community_roles": true,
+  "community_moderation": true,
+  "events": true }
+
+GET /user/me/notifications?page=0&limit=20&unread=true&organization_id=
+Lista as notificações do seu perfil (ou do perfil da organização). unread=true lista só as não lidas.
+Sucesso (200):
+{ "notifications": [ Notificação, ... ], "unread": 3 }
+
+GET /user/me/notifications/ws?organization_id=   (WebSocket)
+Notificações em tempo real em todas as sessões abertas. Exige o cookie de sessão (401 sem login) e a própria
+origem. O cliente não envia nada. Mensagens do servidor:
+{ "type": "ready", "unread": 3 }                                  // Ao conectar
+{ "type": "notification", "notification": Notificação, "unread": 4 }
+{ "type": "unread", "unread": 0 }                                 // Algo foi marcado como lido
+Fechamento 4001: a sessão ou o acesso acabou (não reconecte). Outros: reconecte e recarregue a lista.
+Atrás de proxy, libere o Upgrade de WebSocket nesta rota.
+
+POST /user/me/notifications/read
+Marca notificações como lidas.
+Recebe:
+{ "ids": [300111, 300112], "organization_id": null }   // ids vazio ou ausente = todas
+Sucesso: 204, sem body.
+
+PATCH /user/me/email
+Troca o e-mail. Pode pedir o erro 3.
+Recebe:
+{ "email": "novo@dominio.com", "password": "senha atual" }
+Sucesso (200):
+{ "success": true, "message_code": "EMAIL_CHANGED", "message": "", "email": "novo@dominio.com" }
+O e-mail novo fica como não verificado: o próximo login só funciona depois de verificado.
+Erros:
+  1001 - Senha incorreta
+  1002 - E-mail já usado por outra conta
+
+PATCH /user/me/password
+Troca a senha e encerra todas as outras sessões. Pode pedir o erro 3.
+Recebe:
+{ "current_password": "senha atual", "new_password": "senha nova" }
+Sucesso (200):
+{ "success": true, "message_code": "PASSWORD_CHANGED", "message": "" }
+Erros:
+  1001 - Senha atual incorreta
+  1002 - Senha nova fraca
+
+POST /user/me/otp/renew
+Ativa o OTP ou troca o segredo. Se a conta já tiver OTP/passkey, pede antes o erro 3.
+Recebe: { "password": "sua senha" }
+Sucesso (200):
+{
+    "req_id": "b7Gh...",
+    "secret": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+    "otpauth_url": "otpauth://totp/Hauz:voce%40dominio.com?digits=6&issuer=Hauz&period=30&secret=..."
+}
+Mostre o QR code de otpauth_url (e o segredo, para digitar) e peça um código do app autenticador:
+POST /user/me/otp/verify { "req_id": "b7Gh...", "code": "123456" }
+Os 12 códigos de recuperação só existem a partir daqui: são gravados na confirmação (guarda-se
+sha256(seed + " " + código), com a seed na conta) e a lista anterior, se houver, deixa de valer.
+Sucesso da confirmação (200):
+{ "success": true, "message_code": "OTP_ENABLED", "message": "", "recovery_codes": ["abcdef-ghjkmn", ... 12 códigos] }
+Mostre os códigos nesse momento (ofereça um .txt para baixar): é a única vez que eles aparecem.
+Até a confirmação, o segredo antigo (se houver) continua valendo.
+Erros:
+  1003 - Senha incorreta
+A verificação também pode responder 429 (código 4): máximo de 10 códigos por hora por conta.
+
+GET /user/me/otp/recovery-codes
+Sucesso (200): { "remaining": 11, "total": 12 }. Os códigos nunca voltam a ser mostrados. Erro: 1001 - OTP não está ativo.
+
+POST /user/me/otp/recovery-codes
+Reinicia a lista: gera 12 códigos novos e invalida os antigos. Pede o erro 3: aceita o OTP ou um código da lista atual.
+Sucesso (200): { "success": true, "message_code": "RECOVERY_CODES_RESET", "message": "", "recovery_codes": [...] }
+Erros: 1001 - OTP não está ativo
+
+DELETE /user/me/otp
+Desativa o OTP (e apaga os códigos de recuperação). Pede o erro 3; aceita código de recuperação.
+Sucesso (200): { "success": true, "message_code": "OTP_DISABLED", "message": "" }
+Erros:
+  1001 - OTP não está ativo
+
+GET /user/me/passkeys
+Lista suas passkeys e as sessões abertas com cada uma.
+Sucesso (200):
+[
+    {
+        "id": 4410,
+        "name": "Notebook",
+        "created_at": "...",
+        "last_used_at": "...",
+        "sessions": [ { "id": 99, "user_agent": "Mozilla/5.0 ...", "user_ip": "203.0.113.4", "created_at": "...", "last_used": "...", "expires_at": "..." } ]
+    }
+]
+
+POST /user/me/passkeys
+Cadastra uma passkey em duas etapas.
+Etapa 1, sem "credential" (se a conta já tiver OTP/passkey, pede antes o erro 3):
+  Recebe: { "password": "sua senha" }
+  Sucesso (200): { "req_id": "Ty6...", "options": { "publicKey": {...} } }
+  Passe "options" para navigator.credentials.create().
+Etapa 2:
+  Recebe: { "req_id": "Ty6...", "name": "Notebook", "credential": <resultado de navigator.credentials.create()> }
+  Sucesso (201): { "id": 4410, "name": "Notebook", "created_at": "...", "last_used_at": null }
+Erros:
+  1001 - req_id inválido, expirado ou de outra conta
+  1002 - Credencial inválida
+  1003 - Nome com mais de 50 caracteres
+  1004 - Limite de 20 passkeys
+  1005 - Senha incorreta
+
+DELETE /user/me/passkeys/[id]
+Remove a passkey e encerra as sessões abertas com ela (inclusive a atual, se foi aberta com ela). Pede o erro 3.
+Sucesso: 204, sem body.
+Erros:
+  1001 - Passkey não existe
+
+==========================================================================
+3.3 SESSÕES
+==========================================================================
+
+GET /user/sessions?page=0&limit=20
+Sucesso (200):
+[ { "id": 99, "user_agent": "Mozilla/5.0 ...", "user_ip": "203.0.113.4", "created_at": "...", "last_used": "...", "expires_at": "...", "passkey_id": 4410, "current": true } ]
+
+DELETE /user/sessions/[id]
+Encerra uma sessão. Sucesso: 204. Se a sessão não existir: HTTP 404 com "code": 404.
+
+DELETE /user/sessions
+Encerra todas as sessões, menos a atual. Sucesso: 204.
+
+==========================================================================
+3.4 VERIFICAÇÕES
+==========================================================================
+
+POST /captcha/verify
+Recebe: { "req_id": "...", "token": "<resposta do Turnstile>" }
+Sucesso: a resposta da rota original.
+Erros:
+  1001 - req_id inválido, expirado ou já usado
+  1002 - Captcha não resolvido
+
+POST /user/me/otp/verify
+Recebe: { "req_id": "...", "code": "123456" }
+Sucesso: a resposta da rota original. Não exige login quando conclui um login.
+Erros:
+  1001 - req_id inválido, expirado, já usado ou de outra conta
+  1002 - Código incorreto (ou já usado)
+
+POST /user/me/passkey/verify
+Recebe: { "req_id": "...", "credential": <resultado de navigator.credentials.get() com passkey_options> }
+Sucesso: a resposta da rota original. Se for um login, a sessão fica ligada à passkey.
+Erros:
+  1001 - req_id inválido, expirado, já usado ou de outra conta
+  1002 - Credencial inválida
+
+==========================================================================
+3.5 MEU PERFIL (/user/profile)
+==========================================================================
+
+POST /user/profile
+Cria seu perfil (1 por usuário).
+Recebe:
+{
+    "username": "maria_dev", // A-Za-z0-9_, 3 a 21 caracteres, sem diferenciar maiúsculas
+    "name": "Maria Souza",   // Opcional, até 50 caracteres
+    "bio": "...",            // Opcional
+    "pronouns": "ela/dela",  // Opcional, até 30 caracteres
+    "is_private": false      // Opcional
+}
+Sucesso (200): { "profile": Perfil }
+Erros:
+  1001 - Você já tem um perfil
+  1002 - Username já usado
+
+GET /user/profile
+Sucesso (200): Perfil
+  + "reputation" e "affiliates_count", como em GET /profiles/[username].
+
+PATCH /user/profile
+Atualiza os dados públicos. Envie pelo menos um campo. Aceita "organization_id" (permissão: Editar perfil;
+trocar o username também exige Editar username).
+Recebe:
+{
+    "username": "maria_dev2",  // A-Za-z0-9_, 3 a 21 caracteres
+    "name": "Maria",           // null ou "" remove o nome (passa a aparecer o username)
+    "bio": "...",              // Até 160 caracteres; espaços repetidos viram um
+    "pronouns": "ela/dela"     // Até 30 caracteres
+}
+Sucesso (200): Perfil atualizado
+Erros:
+  1001 - Username já usado
+
+PATCH /user/profile/settings
+Quem pode te mandar reconhecimentos e comentar neles. Aceita "organization_id" (Editar perfil).
+Recebe:
+{ "acknowledgments_from": "FRIENDS", "acknowledgment_comments_from": "BEST_FRIENDS" }  // FRIENDS | BEST_FRIENDS | NOBODY
+Sucesso (200):
+{ "acknowledgments_from": "FRIENDS", "acknowledgment_comments_from": "BEST_FRIENDS" }
+
+PATCH /user/profile/privacy
+Privacidade do perfil. Aceita "organization_id" (Editar perfil).
+Recebe:
+{
+    "is_private": true,                 // Pedidos para seguir precisam de aprovação; postagens, reconhecimentos e relações só para seguidores.
+                                        // Ao voltar para false, os pedidos pendentes são aceitos.
+    "comments_from": "FRIENDS",         // EVERYONE | FOLLOWERS | FRIENDS | BEST_FRIENDS | NOBODY
+    "hide_follow_relations": true       // Esconde de terceiros quem você segue (GET /profiles/[username]/following/[outro])
+}
+Sucesso (200):
+{ "is_private": true, "comments_from": "FRIENDS", "hide_follow_relations": true }
+
+GET /user/profile/acknowledgments?status=pending|approved&page=0&limit=20&organization_id=
+Reconhecimentos recebidos, incluindo os pendentes. Com organização: permissão Aprovar reconhecimentos.
+Sucesso (200): [ Reconhecimento, ... ]
+
+PATCH /user/profile/acknowledgments/[id]/approve
+Aprova um reconhecimento para aparecer no perfil. Body opcional: { "organization_id": ... }
+Sucesso (200): Reconhecimento (com "is_approved": true)
+Erros:
+  1001 - Reconhecimento não existe ou não é seu
+
+DELETE /user/profile/acknowledgments/[id]
+Recusa (se pendente) ou remove (se aprovado). Body opcional: { "organization_id": ... }
+Sucesso: 204, sem body.
+Erros:
+  1001 - Reconhecimento não existe ou não é seu
+
+Filiação (/user/profile/affiliation)
+A organização exibida junto do nome. Onde um perfil aparece vem "affiliated_by": "username_da_organização"
+(ausente sem filiação). Só vale enquanto o perfil for membro da organização e ela não estiver suspensa; sair
+ou ser removido desfaz a filiação. Qualquer membro pode se filiar, sem permissão específica. Perfis de
+organização também se filiam (às organizações das quais são membro): envie "organization_id" (permissão:
+Editar perfil) para agir como a organização.
+
+GET /user/profile/affiliation?organization_id=
+Sucesso (200): { "affiliated_by": "hauz" }   // null sem filiação
+
+GET /user/profile/affiliation/options?page=0&limit=20&organization_id=
+Organizações às quais você pode se filiar.
+Sucesso (200): [ { "organization_id": 456, "profile": Perfil, "current": true }, ... ]
+
+POST /user/profile/affiliation    (filiar)
+PATCH /user/profile/affiliation   (trocar)
+{ "username": "hauz", "organization_id": null }
+Sucesso (200): { "affiliated_by": "hauz" }
+Erros:
+  8    - Organização inexistente, ou você não é membro dela
+  18   - Organização suspensa
+  1001 - Já há filiação (POST) ou já é essa organização (PATCH)
+  1002 - Não há filiação para trocar (PATCH)
+
+DELETE /user/profile/affiliation  (desfiliar)
+Body opcional: { "organization_id": ... }
+Sucesso: 204. Erro 1002 - Não há filiação.
+
+GET /profiles/[username]/affiliates?page=0&limit=20
+Perfis filiados à organização [username].
+Sucesso (200): [ Perfil, ... ]
+
+Organizações membro de organizações
+O vínculo não dá permissões; serve para a filiação. Todas exigem a permissão Gerenciar membros na
+organização [id].
+
+GET    /organizations/[id]/organizations             Organizações membro e convidadas de [id]
+POST   /organizations/[id]/organizations/[username]  Convida (201). 1001: já convidada ou membro
+DELETE /organizations/[id]/organizations/[username]  Remove ou cancela o convite (204). 1002: não existe
+GET    /organizations/[id]/memberships               Organizações das quais [id] é membro ou foi convidada
+POST   /organizations/[id]/memberships/[username]    Aceita o convite (204). 1002: não há convite
+DELETE /organizations/[id]/memberships/[username]    Sai ou recusa (204). 1002: não existe
+Listas: [ { "organization_id": 456, "username": "hauz", "status": "pending|accepted", "created_at": "..." } ]
+
+GET /user/profile/xp?organization_id=
+Sucesso (200): XP
+
+==========================================================================
+3.6 OUTROS PERFIS (/profiles/[username])
+==========================================================================
+
+GET /profiles/[username]
+Sucesso (200): Perfil
+  + "affiliates_count" (número): filiados da organização. Ausente quando não há nenhum.
+  + "reputation" (inteiro): soma, por postagem e comentário, de ±log2(1 + |upvotes - downvotes|), com o sinal
+  do saldo, arredondada. Cada voto a mais na mesma postagem pesa menos. Quando a mesma pessoa repete o mesmo
+  voto no perfil, ele vale cada vez menos (1, 1/2, 1/3...). Não contam o voto do próprio autor, votos de
+  organizações nem de quem convidou o autor ou foi convidado por ele, até 2 níveis.
+  Recalculada todo dia às 3h de Brasília.
+Erros:
+  1001 - Perfil não existe (ou está suspenso ou bloqueado)
+
+POST /profiles/[username]/follow
+Segue o perfil, ou pede para seguir se ele for privado. Repetir não muda nada: quem já foi aceito continua aceito. O perfil recebe a notificação FOLLOW ou FOLLOW_REQUEST.
+Body opcional: { "organization_id": ... }
+Sucesso (200): { "status": "accepted" }   // ou "pending"
+Erros:
+  1001 - Perfil não existe
+
+DELETE /profiles/[username]/follow
+Deixa de seguir ou cancela o pedido. Responde igual se você já não seguia. Desfaz a marcação de melhor amigo.
+Body opcional: { "organization_id": ... }
+Sucesso (200): { "status": null }
+
+POST /profiles/[username]/follow-requests/[quem-pediu]/accept
+Aceita um pedido para seguir recebido por [username] (seu perfil, ou da sua organização com "organization_id").
+Sucesso (200): { "status": "accepted" }
+Erros:
+  1001 - Perfil ou pedido não existe
+
+DELETE /profiles/[username]/follow-requests/[quem-pediu]
+Recusa o pedido. Body opcional: { "organization_id": ... }
+Sucesso: 204.
+Erros:
+  1001 - Perfil ou pedido não existe
+
+GET /profiles/[username]/following?organization_id=
+Sua relação com o perfil.
+Sucesso (200):
+{
+    "you_follow": "accepted",   // "accepted" | "pending" | null
+    "follows_you": null,
+    "friends": false,
+    "you_marked_best": false,
+    "they_marked_best": false,
+    "best_friends": false
+}
+
+GET /profiles/[username]/following/[outro]?organization_id=
+Relação entre dois perfis. Só considera seguimentos aceitos.
+Sucesso (200):
+{ "follows": true, "followed_by": true, "friends": true, "best_friends": false }   // follows = [username] segue [outro]
+Erros:
+  1001 - Algum dos perfis não existe
+  1002 - Um dos perfis é privado e você não o segue, ou escondeu as relações
+
+POST /profiles/[username]/best-friend
+Marca o perfil como melhor amigo. Vira "melhores amigos" quando os dois se marcam. Precisam ser amigos.
+Sucesso (200): { "is_best_friend": true }
+Erro: 5 (HTTP 403) se vocês não se seguem mutuamente.
+
+DELETE /profiles/[username]/best-friend
+Sucesso (200): { "is_best_friend": false }
+
+GET /profiles/[username]/acknowledgments?page=0&limit=20
+Reconhecimentos aprovados do perfil, com comentários.
+Sucesso (200): [ Reconhecimento, ... ]
+Erros:
+  1001 - Perfil não existe
+  1002 - Perfil privado que você não segue
+
+POST /profiles/[username]/acknowledgments
+Envia um reconhecimento (fica pendente até o perfil aprovar). Vocês precisam ser amigos e o perfil
+precisa aceitar de você (acknowledgments_from). Com organização: permissão Enviar reconhecimentos.
+Recebe:
+{ "message": "Me ajudou muito no projeto!", "organization_id": null }   // 1 a 500 caracteres
+Sucesso (201): Reconhecimento (com "is_approved": false)
+Erros:
+  1001 - Perfil não existe
+  1003 - Vocês não são amigos ou o perfil não aceita
+
+POST /profiles/[username]/acknowledgments/[id]/comment
+Comenta num reconhecimento aprovado de [username]. Quem comenta precisa ser amigo de [username]
+(ou ser o próprio) e estar no público de acknowledgment_comments_from.
+Recebe:
+{ "content": "Concordo!", "organization_id": null }   // 1 a 500 caracteres
+Sucesso (201):
+{ "id": 9001, "author": Perfil, "content": "Concordo!", "created_at": "..." }
+Erros:
+  1001 - Perfil não existe
+  1003 - Vocês não são amigos ou o perfil não aceita
+  1004 - Reconhecimento não existe, não é desse perfil ou ainda não foi aprovado
+
+GET /profiles/[username]/xp
+Sucesso (200): XP
+Erros:
+  1001 - Perfil não existe
+
+==========================================================================
+3.7 POSTAGENS
+==========================================================================
+
+GET /feed
+Feed do seu perfil: postagens de quem você segue e dos canais de comunidades que você pode ver.
+Melhores amigos aparecem primeiro. Respeita a privacidade dos autores.
+Paginação: ?page=0&limit=10. page=0 começa do topo; page=1, 2... continuam sem repetir o que já veio
+(o servidor guarda isso por 6h). Uma página pode vir com menos itens que "limit"; vazia: o feed acabou.
+Sem login há uma página só.
+Sucesso (200): [ Postagem, ... ]
+
+POST /posts
+Cria uma postagem ou um comentário (com parent_id). Eventos não são criados aqui (ver 3.8).
+Recebe:
+{
+    "title": "Opcional",
+    "data": [
+        { "type": "TEXT", "content": "Texto" },
+        { "type": "POLL", "title": "Pergunta", "options": ["A", "B"], "ends_at": 1440 }    // ends_at: minutos até acabar (1 a 50400); 2 a 10 opções
+    ],
+    "parent_id": 123,           // Opcional: comentário
+    "community": "golang",      // Opcional: postar numa comunidade
+    "channel_id": 77,           // Obrigatório com "community": é o canal que dá a permissão
+    "organization_id": 456      // Opcional: postar como organização (permissão Postar)
+}
+Sucesso (201): { "post": Postagem }
+Erros:
+  1001 - Dados inválidos (fragmento malformado, IMAGE, ...)
+  1002 - Mais de 5000 caracteres de texto
+  1003 - O autor da postagem pai não aceita seus comentários (comments_from)
+  1004 - Postagem em comunidade sem channel_id (comentários usam o canal da postagem pai)
+
+GET /posts/[id]
+Sucesso (200): Postagem (resultados de enquete ocultos se você não votou)
+
+PATCH /posts/[id]
+Edita sua postagem (POST ou QUOTE). Envie "title", "data" ou os dois. Aceita "organization_id"
+(editar postagem de outro membro exige Editar postagens de outros).
+Recebe:
+{ "title": "Novo título", "data": [ { "type": "TEXT", "content": "Texto novo" } ] }   // "data" substitui todos os fragmentos
+Sucesso (200): { "post": Postagem }
+Erros:
+  1001 - Dados inválidos (IMAGE e EVENT não são aceitos aqui; título até 300)
+  1002 - Mais de 5000 caracteres de texto
+  1003 - Tipo não editável (REPOST, GITHUB, EVENT; eventos usam PATCH /events/[id])
+  1004 - A postagem tem enquete: só o título pode mudar
+  12   - A postagem não é sua
+
+DELETE /posts/[id]
+Apaga sua postagem. Aceita "organization_id" (body ou query): para apagar uma postagem da organização,
+a sua exige Postar e a de outro membro, Apagar postagens de outros. Eventos de comunidade exigem a permissão Gerenciar eventos (autor ou não);
+sem ela, erro 14.
+Sucesso (200): { "deleted": true }
+Erros:
+  1001 - Postagem não existe
+  12   - A postagem não é sua
+
+GET /posts/[id]/comments?page=0&limit=20&organization_id=
+Comentários, do mais antigo para o mais novo.
+Sucesso (200): [ Postagem, ... ]
+
+POST /posts/[id]/repost
+Body opcional: { "organization_id": ..., "community": "go", "channel_id": 77 }
+Sem "community", vai para o perfil. Com ela, "channel_id" é obrigatório e é preciso poder postar no canal.
+Postagem de comunidade privada só pode ser repostada ou citada na própria comunidade (ou no perfil).
+Sucesso (201): { "post": Postagem }  // "type": "REPOST", "parent_id": id
+
+POST /posts/[id]/quote
+Recebe "title", "data", "organization_id", "community" e "channel_id" (mesmas regras do repost); EVENT não é aceito.
+Sucesso (201): { "post": Postagem }  // "type": "QUOTE"
+Erros:
+  1001 - Dados inválidos
+  1002 - Mais de 5000 caracteres
+
+POST /posts/[id]/like
+Recebe: { "type": "UPVOTE", "organization_id": null }   // UPVOTE | DOWNVOTE
+Sucesso (201): { "liked": true }
+Erros:
+  1001 - Você já curtiu
+
+PATCH /posts/[id]/like
+Recebe: { "type": "DOWNVOTE", "organization_id": null }
+Sucesso (201): { "changed": true }
+Erros:
+  1001 - Você não curtiu
+  1002 - O tipo já era esse
+
+DELETE /posts/[id]/like
+Body opcional: { "organization_id": ... }
+Sucesso (201): { "deleted": true }
+Erros:
+  1001 - Você não curtiu
+
+POST /posts/[id]/polls/[id do fragmento]/vote
+Recebe: { "option_id": 10, "organization_id": null }
+Sucesso (200): { "voted": true, "timestamp": "..." }
+Erros:
+  1001 - Fragmento não existe ou não é enquete
+  1002 - Opção não existe ou não é dessa enquete
+  1003 - Você já votou
+  1004 - A enquete já acabou
+
+GET /posts/[id]/polls/[id do fragmento]/votes?organization_id=
+Resultado. Liberado para quem votou, para o autor e para todos depois que a enquete acaba.
+Sucesso (200):
+{
+    "fragment_id": 2,
+    "title": "Qual linguagem?",
+    "ended": false,
+    "ends_at": "2026-12-20T12:00:00Z",
+    "total": 30,
+    "my_vote": 10,
+    "options": [ { "id": 10, "option": "Go", "votes": 18 }, { "id": 11, "option": "Rust", "votes": 12 } ]
+}
+Erros:
+  1001 - Fragmento não existe ou não é enquete
+  1002 - Resultado ainda oculto (você não votou e a enquete não acabou)
+
+==========================================================================
+3.8 EVENTOS
+==========================================================================
+Eventos pertencem a uma comunidade e são criados, editados e apagados por quem tem a permissão
+Gerenciar eventos (ou Admin). O evento é uma postagem "type": "EVENT" com um fragmento EVENT;
+o [id] do evento é o "id" desse fragmento. Para apagar: DELETE /posts/[id da postagem].
+Inscritos recebem as notificações EVENT_REMINDER (até 3 horas antes), EVENT_STARTED (no horário) e EVENT_UPDATED.
+
+POST /communities/[name]/events
+Cria um evento. "channel_id" é opcional: com ele o evento é anunciado (repost) no canal, e é preciso poder postar nele. Sem ele o evento fica só na comunidade. Para divulgar depois, use POST /posts/:id/repost em qualquer canal ou comunidade (mesmas permissões do repost). O evento guarda "announce_channel_id".
+Recebe:
+{
+    "title": "Meetup",                          // Até 200 caracteres
+    "content": "Descrição (opcional)",          // Até 2000
+    "starts_at": "2027-01-15T22:00:00Z",        // No futuro, até 365 dias
+    "location": "Online (opcional)",            // Até 200
+    "channel_id": 77,                           // Opcional
+    "organization_id": null                     // Opcional
+}
+Sucesso (201): { "post": Postagem }
+Erros:
+  1003 - Campos ou canal inválidos
+  14   - Sem permissão da comunidade
+
+POST /events/[id]/attendees
+Inscreve você (ou a organização) no evento. Repetir não muda nada.
+Body opcional: { "organization_id": ... }
+Sucesso (200): { "event_id": 3, "attending": true, "attendees": 43 }
+Erros:
+  1001 - Evento não existe, foi apagado ou você não pode vê-lo
+  1002 - O evento já começou
+
+DELETE /events/[id]/attendees
+Body opcional: { "organization_id": ... }
+Sucesso (200): { "event_id": 3, "attending": false, "attendees": 42 }
+Erros:
+  1001 - Evento não existe
+
+PATCH /events/[id]
+Edita o evento (permissão Gerenciar eventos na comunidade; não precisa ser o autor). Aceita "organization_id".
+Recebe (pelo menos um campo):
+{ "title": "Meetup de Go #2", "content": "...", "starts_at": "2027-01-16T22:00:00Z", "location": "São Paulo", "organization_id": null }
+Sucesso (200):
+{ "event": { "id": 3, "type": "EVENT", "title": "Meetup de Go #2", "content": "...", "starts_at": "...", "location": "São Paulo", "attendees": 42 } }
+Erros:
+  1001 - Evento não existe
+  1002 - O evento já começou
+  1003 - Campos inválidos (mesmas regras da criação)
+  14   - Sem permissão da comunidade
+  12   - Evento antigo (sem comunidade) que não é seu
+
+POST /events/[id]/start
+Começa o evento agora, antes do horário marcado (mesma permissão do PATCH). "starts_at" passa a ser o momento atual
+e todos os inscritos recebem EVENT_STARTED imediatamente (o lembrete e o aviso de início não se repetem).
+Recebe (opcional): { "organization_id": null }
+Sucesso (200): { "event": { ...fragmento EVENT } }
+Erros:
+  1001 - Evento não existe
+  1002 - O evento já começou
+  14   - Sem permissão da comunidade
+  12   - Evento antigo (sem comunidade) que não é seu
+
+Depois que o evento começa, ninguém mais consegue se inscrever (erro 1002 em POST /events/[id]/attendees) nem editá-lo.
+
+==========================================================================
+3.9 INTEGRAÇÃO COM O GITHUB
+==========================================================================
+
+POST /user/profile/github-integration
+Cria uma integração para um repositório. Aceita "organization_id" (permissão Postar).
+Recebe: { "repository": "dono/repositorio", "organization_id": null }
+Sucesso (201):
+{
+    "id": 7001,
+    "repository": "dono/repositorio",
+    "created_at": "...",
+    "webhook_url": "/api/v1/user/profile/github-integration/7001",
+    "secret": "kD93..."    // Só aparece aqui
+}
+No GitHub: Settings > Webhooks > Add webhook, Payload URL = https://[DOMAIN] + webhook_url,
+Content type = application/json, Secret = secret.
+Erros:
+  1004 - Limite de 20 integrações por perfil
+
+GET /user/profile/github-integration?organization_id=
+Sucesso (200): [ { "id": 7001, "repository": "dono/repositorio", "created_at": "...", "webhook_url": "..." } ]
+
+DELETE /user/profile/github-integration/[id]
+Body opcional: { "organization_id": ... }
+Sucesso: 204. Erros: 1001 - Integração não existe.
+
+POST /user/profile/github-integration/[id]
+Webhook chamado pelo GitHub (não usa cookie; é autenticado pela assinatura X-Hub-Signature-256).
+Eventos que viram postagem do tipo GITHUB: push (com commits), release publicada,
+pull request aberto ou mesclado. Os demais são ignorados.
+Sucesso:
+  ping                        -> 200 { "pong": true }
+  evento que vira postagem    -> 201 { "post_id": 291... }
+  evento ignorado             -> 204
+Erros:
+  1001 - Integração não existe
+  1002 - Assinatura ausente ou incorreta
+  1003 - O evento é de outro repositório
+  13   - Quem criou a integração perdeu a permissão de postar pela organização
+
+==========================================================================
+3.10 ORGANIZAÇÕES
+==========================================================================
+O id da organização não é o do perfil dela.
+Erros comuns destas rotas: 5, 6, 8, 13.
+
+GET /organizations
+Organizações de que você é membro.
+Sucesso (200): [ { "id": 456, "profile": Perfil, "permissions": 8, "created_at": "...", "updated_at": "..." } ]
+
+POST /organizations
+{ "username": "empresa", "name": "", "bio": "", "pronouns": "" }
+Admin: cria na hora (201 { "id": ... }). Demais: abre um pedido para um Admin aprovar
+(202 { "request_id": ..., "status": "PENDING" }), no máximo 3 pendentes por conta.
+Erros: 409 com código 5 - username em uso ou já pedido · 1001 - limite de pedidos pendentes · 1002 - ative OTP ou passkey antes de pedir.
+
+GET /organizations/requests?page=0&limit=20
+Seus pedidos, do mais recente ao mais antigo, com "status" e "note".
+
+GET /organizations/[id]
+Sucesso (200): { "profile": Perfil, "roles": [ { "id": 1, "name": "Membro", "position": 255, "permissions": 8 } ], "created_at": "...", "updated_at": "..." }
+
+DELETE /organizations/[id]
+Só o dono. Recebe { "password": "..." }; depois pede o captcha (erro 2) e, se a conta tiver OTP ou passkey,
+o segundo fator (erro 3). Sucesso: 204.
+Erros: 1002 (HTTP 401) - senha incorreta · 1001 (HTTP 409) - a organização ainda é dona de comunidades; apague-as antes.
+
+PATCH /organizations/[id]
+Recebe: { "name": "...", "bio": "...", "pronouns": "..." }   // Todos opcionais
+Sucesso: 204.
+
+PATCH /organizations/[id]/username
+Recebe: { "username": "novo_nome" }
+Sucesso: 204.
+
+GET /organizations/audit-logs?organization_id=456&page=0&limit=20
+Permissão: Ver auditoria.
+Sucesso (200): [ { "id": 1, "action_flag": 2, "metadata": "member_invited", "created_at": "...", "author": {...}, "organization": {...} } ]
+
+GET /organizations/[id]/members?page=0&limit=20
+Só os membros aceitos.
+Sucesso (200): [ { "user_id": 123, "profile": Perfil, "status": "accepted", "roles": [...], "communities_restricted": false, "created_at": "..." } ]
+
+GET /organizations/invites?page=0&limit=20
+Convites pendentes para a sua conta. Para aceitar ou recusar, use as rotas abaixo com o "user_id" (o seu).
+Sucesso (200): [ { "organization_id": 456, "profile": Perfil, "user_id": 123, "created_at": "..." } ]
+
+POST /organizations/[id]/members/[username]/invite
+Convida pelo username (permissão Gerenciar membros). Sucesso: 204.
+
+POST /organizations/[id]/members/id/[user_id]
+Com o id de outro usuário: convida (permissão Gerenciar membros). Com o seu id: aceita um convite pendente.
+Se o usuário desativou allow_organization_invites, responde o erro 12.
+O convidado recebe a notificação ORGANIZATION_INVITE (com "organization_id").
+Sucesso: 204.
+
+DELETE /organizations/[id]/members/id/[user_id]
+Com o id de outro usuário: cancela o convite ou remove o membro. Com o seu id: recusa o convite ou sai
+da organização (o dono não sai: erro 12). Sucesso: 204.
+
+POST /organizations/[id]/roles
+Recebe: { "name": "Editor", "position": 10, "permissions": 24 }
+Sucesso (201): { "id": 12, "name": "Editor", "position": 10, "permissions": 24 }
+
+PATCH /organizations/[id]/roles/[role_id]
+Recebe: { "name": "...", "position": 11, "permissions": 8 }   // Todos opcionais
+Sucesso: 204.
+
+POST /organizations/[id]/members/[username]/roles/[role_id]
+DELETE /organizations/[id]/members/[username]/roles/[role_id]
+Dá ou tira um cargo. Permissão: Gerenciar cargos. Sucesso: 204.
+
+==========================================================================
+3.11 COMUNIDADES
+==========================================================================
+
+GET /communities?organization_id=
+Comunidades de que você (ou a organização) faz parte, na ordem definida por PATCH /communities.
+As que nunca foram ordenadas vêm no fim, por data de entrada.
+Sucesso (200): [ Comunidade, ... ]
+
+PATCH /communities
+Move uma comunidade da sua lista (a ordem é de cada perfil; a da organização é compartilhada).
+Body: { "community": "go", "before": "rust", "organization_id"? }  // ou "after": envie só um dos dois
+Sucesso: 204. Erros: before e after juntos ou nenhum, ou a mesma comunidade (400);
+comunidade que não está na sua lista (404).
+
+GET /communities/search?q=go&limit=20
+Pesquisa por nome ou descrição, inclusive privadas (encontrar não dá acesso). Exige login.
+q: 1 a 100 caracteres; limit: 1 a 50.
+Sucesso (200): [ Comunidade, ... ]
+
+GET /communities/[name]?organization_id=
+Sucesso (200): Comunidade com "me" (seu registro de membro, se houver):
+{ "name": "golang", "description": "...", "visibility": "PUBLIC", "me": { "roles": ["55"], "joined_at": "..." } }
+
+POST /communities/[name]
+Cria uma comunidade. Com "organization_id", a dona é a organização (permissão Admin dela).
+Recebe: { "preset": "BASIC", "organization_id": null }   // preset: BASIC, OPEN_SOURCE, STUDY, PRODUCT ou GAMEDEV; cada um cria seus canais e os cargos padrão
+Sucesso (200): Comunidade
+
+PATCH /communities/[name]
+Muda nome, descrição e/ou visibilidade (envie ao menos um campo).
+Permissão: Gerenciar comunidade para a descrição; Admin para nome e visibilidade.
+Recebe: { "name"?: "golang-br", "description"?: "...", "visibility"?: "PRIVATE", "organization_id"? }
+  description: até 700 bytes (vazia apaga); visibility: PUBLIC, AUTHED ou PRIVATE.
+Sucesso (200): Comunidade
+Deixar de ser PRIVATE aceita os pedidos de entrada pendentes. Depois de renomear, as rotas usam o
+novo nome e o antigo fica livre para outra comunidade.
+Erros: 1001 - nome em uso ou reservado · 9 - comunidade inexistente · 14 - sem permissão · 18 - suspensa
+
+DELETE /communities/[name]
+Só o dono. Se a dona for uma organização, um Admin dela com ?organization_id=. Sucesso: 204.
+
+POST /communities/[name]/join
+Entra (PUBLIC/AUTHED) ou pede para entrar (PRIVATE). Repetir não muda nada. Banidos recebem o erro 14;
+comunidade suspensa, o erro 18.
+Body opcional: { "organization_id": ... }
+Sucesso: 204.
+
+POST /communities/[name]/leave
+Sai ou cancela o pedido. Body opcional: { "organization_id": ... }
+Sucesso: 204.
+
+GET /communities/[name]/members?organization_id=&page=0&limit=20
+Sucesso (200): [ Membro, ... ]   // Lista vazia se você não tem acesso
+
+GET /communities/[name]/roles?organization_id=
+Sucesso (200): [ Cargo, ... ]
+
+POST /communities/[name]/roles
+Permissão: Gerenciar cargos. O cargo precisa ficar abaixo do seu cargo mais alto e não pode ter
+permissões que você não tem.
+Recebe: { "name": "Moderador", "position": 10, "permissions": 2064, "color": 16711680, "organization_id": null }  // position 1 a 253
+Sucesso (201): Cargo
+
+PATCH /communities/[name]/roles/[id]
+Mesmas regras; todos os campos opcionais (envie ao menos um). Cargos de dono não mudam; nos cargos
+de membro (254) e convidado (255) só "permissions" muda.
+Sucesso (200): Cargo
+
+DELETE /communities/[name]/roles/[id]?organization_id=
+Sucesso: 204. Cargos reservados não podem ser removidos.
+
+POST /communities/[name]/members/[username]/roles
+DELETE /communities/[name]/members/[username]/roles
+Dá ou tira um cargo. Permissão: Gerenciar cargos, com cargo acima do cargo em questão. Não dá para
+tirar de si mesmo um cargo que seja o único a conceder alguma permissão sua. Só membros ativos recebem cargos.
+Recebe: { "role_id": 55, "organization_id": null }
+Sucesso: 204.
+
+GET /communities/[name]/channels?organization_id=
+Canais que você pode ver.
+Sucesso (200): [ Canal, ... ]
+
+POST /communities/[name]/channels
+Permissão: Gerenciar canais (também na categoria pai, se houver).
+Recebe: { "name": "geral", "type": 1, "parent_id": 70, "organization_id": null }   // parent_id não vale para type 2
+Sucesso (201): Canal
+
+GET /communities/[name]/channels/[id]?organization_id=
+Sucesso (200): Canal
+Erros: 1001 - Canal não existe ou você não pode vê-lo
+
+PATCH /communities/[name]/channels/[id]
+Recebe: { "name": "novo-nome", "parent_id": 70, "organization_id": null }   // Ao menos um; categoria não entra em categoria
+Sucesso (200): Canal
+
+DELETE /communities/[name]/channels/[id]?organization_id=
+Sucesso: 204.
+
+GET /communities/[name]/channels/[id]/permissions?organization_id=
+Permissão: Gerenciar canais no canal.
+Sucesso (200):
+{
+    "role_permissions":   [ { "allowed_perms": 2, "denied_perms": 4, "community_role": {...}, "community_channel": {...} } ],
+    "member_permissions": [ { "allowed_perms": 0, "denied_perms": 2, "community_member": {...}, "community_channel": {...} } ]
+}
+
+PATCH /communities/[name]/channels/[id]/permissions
+Define o override de UM cargo ou membro no canal. Só pode conceder permissões que você tem e não
+pode negar permissões suas. O cargo ou membro alvo precisa estar abaixo de você na hierarquia
+(no caso de membro, você mesmo também vale).
+Recebe: { "role_id": 55, "allowed_perms": 2, "denied_perms": 4, "organization_id": null }   // ou "profile_id" no lugar de role_id
+Sucesso (200): o override. Se allowed_perms e denied_perms forem 0, o override é removido e responde 204.
+
+GET /communities/[name]/feed
+GET /communities/[name]/channels/[id]/feed
+Feed geral da comunidade ou de um canal.
+
+GET /communities/[name]/events
+Eventos ativos da comunidade: starts_at no futuro ou iniciados há menos de 90 dias, em ordem cronológica.
+Exige login; aceita ?page=0&limit=20 e organization_id. Respeita o acesso aos canais.
+Sucesso (200): [ Postagem, ... ]
+Os dois feeds aceitam ?page=0&limit=20, com a mesma paginação do GET /feed.
+
+DELETE /communities/[name]/mod/post/[id]
+Oculta uma postagem da comunidade. Permissão: Apagar postagens de outros. Sucesso: 204.
+
+POST /communities/[name]/mod/post/[id]/restore
+Restaura uma postagem ocultada pela comunidade (não as apagadas pelo autor ou pela plataforma). Sucesso: 204.
+
+POST /communities/[name]/mod/user/[username]/ban
+POST /communities/[name]/mod/user/[username]/unban
+POST /communities/[name]/mod/user/[username]/kick
+POST /communities/[name]/mod/user/[username]/mute
+POST /communities/[name]/mod/user/[username]/unmute
+Permissão: Gerenciar membros. Só dá para moderar quem está abaixo de você na hierarquia de cargos (o dono
+nunca é alvo). Tudo fica no histórico de auditoria.
+  ban    - bloqueia entrar e interagir (postar, comentar, curtir, votar, repostar, citar)
+  unban  - tira o banimento (a pessoa precisa entrar de novo)
+  kick   - tira da comunidade
+  mute   - impede interagir por um tempo
+  unmute - tira o mute
+Recebe (opcional, exceto no mute):
+{ "reason": "Spam" }                           // reason até 500 (ban, unban, kick, mute, unmute)
+{ "reason": "Spam", "duration_minutes": 60 }   // só o mute usa duration_minutes (obrigatório, 1 a 525600)
+                                               // ban é sempre permanente; ban/kick/unban não pedem duração
+Sucesso: 204.
+Erros: 1001 - Perfil não existe ou é você.
+
+GET /communities/[name]/mod/bans?page=0&limit=20
+Permissão: Gerenciar membros. Sucesso (200): [ { "profile": Perfil, "reason": "...", "banned_until": null } ]
+
+GET  /communities/[name]/mod/requests?page=0&limit=20
+POST /communities/[name]/mod/requests/[username]/approve
+POST /communities/[name]/mod/requests/[username]/reject
+Pedidos para entrar em comunidade privada. Permissão: Gerenciar membros.
+Erros: 1001 - Não há pedido desse perfil.
+
+GET   /communities/[name]/mod/reports?status=OPEN&page=0&limit=20
+PATCH /communities/[name]/mod/reports/[id]   { "status": "RESOLVED" | "DISMISSED", "note": "opcional" }
+Denúncias de postagens da comunidade (sem mostrar quem denunciou). Permissão: Apagar postagens de outros.
+Essa fila é separada: tratar aqui NÃO tira a denúncia da fila da plataforma.
+
+GET /communities/[name]/audit-logs?page=0&limit=50
+Permissão: Ver auditoria. Do mais recente para o mais antigo.
+Sucesso (200): [ { "id": 1, "action_flag": 2, "metadata": "{...}", "author": {...}, "created_at": "..." } ]
+
+SEGREGAÇÃO DE MEMBROS DE ORGANIZAÇÃO
+GET /organizations/[id]/members/id/[user_id]/communities
+PUT /organizations/[id]/members/id/[user_id]/communities
+{ "restricted": true, "communities": ["golang", "rust"] }   // restricted=false remove a restrição
+Um membro restrito, agindo com organization_id, só acessa as comunidades da lista (nas demais: erro 13).
+A conta pessoal dele não muda. Ler a própria restrição é livre; o resto exige Gerenciar membros e um alvo
+abaixo de você. Quem é restrito não libera além do que tem, e seus convidados herdam a restrição.
+
+
+==========================================================================
+3.12 MODERAÇÃO DA PLATAFORMA
+==========================================================================
+Cargos da conta: Membro < Moderador < Admin < Dono. Só se age sobre quem tem cargo menor que o seu.
+O Dono é definido pela variável PLATFORM_OWNER_EMAIL.
+Moderador: denúncias, postagens, avisos e suspensões. Admin: tudo isso, mais banir, promover ou
+rebaixar Moderadores, aprovar organizações, dar verificados e apagar comunidades. Dono: gerencia os Admins.
+Admins e Dono criam e renomeiam perfis, organizações e comunidades sem a lista de nomes bloqueados
+(só vale o formato; "search" continua reservado em comunidades).
+Erros comuns: 17 - sem cargo; 1001 - não existe; 1002 - alvo no seu nível ou acima; 1003 - estado não permite.
+
+GET    /moderation/reports?status=OPEN&page=0&limit=20      (Moderador)
+GET    /moderation/reports/[id]
+GET    /moderation/users/[username]/invites?page=0&limit=20   (Admin; sem os códigos)
+POST   /moderation/users/[username]/invites   { "quantity": 1 }   (Admin; 201 { "created": 1 })
+DELETE /moderation/users/[username]/invites/[id]              (Admin; só convites não usados)
+POST   /moderation/invites                    { "quantity": 1 }   (Admin; para todas as contas ativas)
+POST   /moderation/reputation                                     (Admin; recalcula todas; 200 { "recalculated": 10 })
+PATCH  /moderation/reports/[id]          { "status": "RESOLVED" | "DISMISSED", "note": "" }
+DELETE /moderation/posts/[id]            { "reason": "..." }  (o autor é notificado)
+POST   /moderation/posts/[id]/restore    { "reason": "..." }  (só o que a plataforma removeu)
+
+POST   /moderation/users/[username]/punishments
+{ "type": "WARN" | "SUSPEND" | "BAN", "reason": "...", "level": 0, "duration_minutes": 60 }
+  WARN: só avisa. SUSPEND: exige duration_minutes. BAN: permanente, exige Admin.
+  Suspensão e banimento encerram as sessões; o login responde o erro 15.
+GET    /moderation/users/[username]/punishments?page=0&limit=20
+DELETE /moderation/punishments/[id]      (revoga; BAN exige Admin)
+PUT    /moderation/users/[username]/role { "role": "MEMBER" | "MODERATOR" | "ADMIN" }   (Admin)
+       Admin só alterna entre MEMBER e MODERATOR; só o Dono promove ou rebaixa ADMIN.
+
+ACESSO TOTAL (Admin e Dono)
+Passam por todos os filtros: comunidades e canais privados, permissões de comunidade e de organização
+(sem ser membro), perfis privados, bloqueios na leitura e suspensões. O feed pessoal não muda.
+
+SUSPENSÕES (Admin)
+Contas: POST /moderation/users/[username]/punishments com "SUSPEND" (Moderador).
+GET    /moderation/organizations?page=0&limit=20
+GET    /moderation/communities?page=0&limit=20
+PUT    /moderation/organizations/[id]/suspension   { "reason": "...", "duration_minutes": 0 }   // 0: indefinida
+DELETE /moderation/organizations/[id]/suspension   { "reason": "..." }
+PUT    /moderation/communities/[name]/suspension   { "reason": "...", "duration_minutes": 0 }
+DELETE /moderation/communities/[name]/suspension   { "reason": "..." }
+Organização suspensa: membros não agem por ela nem a apagam (erro 18 ou 13); o perfil e as postagens
+somem para os demais. Comunidade suspensa: some da busca, fica inacessível e ninguém interage nela.
+
+PEDIDOS DE ORGANIZAÇÃO (Admin)
+GET    /moderation/organization-requests?status=PENDING&page=0&limit=20
+PATCH  /moderation/organization-requests/[id]   { "status": "APPROVED" | "REJECTED", "note": "" }
+       APPROVED responde 200 { "id": organização }; REJECTED responde 204. Quem pediu é notificado.
+       Erros: 1004 - o username foi registrado por outra conta depois do pedido (rejeite).
+
+VERIFICADOS (Admin)
+Perfil verificado traz "verification": USER (só perfil pessoal) ou, só em organizações, ORGANIZATION,
+PLATFORM_OFFICIAL, IMPORTANT_TECH (importante para a programação/computação) e GOVERNMENT.
+PUT    /moderation/profiles/[username]/verification   { "type": "IMPORTANT_TECH", "reason": "..." }
+DELETE /moderation/profiles/[username]/verification   { "reason": "..." }
+GET    /moderation/verification-requests?status=PENDING&page=0&limit=20
+PATCH  /moderation/verification-requests/[id]         { "status": "APPROVED" | "REJECTED", "note": "" }
+       Um Admin não analisa o próprio pedido (1002).
+Trocar o username remove o selo (exceto quando quem troca é Admin).
+
+PEDIR VERIFICADO DE USUÁRIO
+GET    /user/profile/verification    -> { "verification": "", "request": {...}|null, "next_allowed_at": "..."|null }
+POST   /user/profile/verification
+{ "full_name": "3 a 100", "message": "por que quer o selo, 30 a 2000",
+  "proof": "como prova ser quem diz ser, 30 a 2000", "links": ["https://..."] }   // 1 a 5 links
+Sucesso (201): o pedido. Um pedido a cada 6 meses (contados do anterior, aprovado ou não).
+Erros: 1001 - já é verificado · 1002 - já pediu nos últimos 6 meses · 1003 - e-mail não verificado
+Ao aprovar: 1005 (409) se o username mudou depois do pedido.
+DELETE /moderation/communities/[name]    { "reason": "..." }   (Admin)
+GET    /moderation/audit-logs?page=0&limit=20
+
+
+==========================================================================
+3.13 DENÚNCIAS, BLOQUEIOS, HISTÓRICO E EXCLUSÃO DE CONTA
+==========================================================================
+POST /posts/[id]/report
+POST /profiles/[username]/report
+{ "reason": "SPAM|HARASSMENT|HATE|SEXUAL|VIOLENCE|ILLEGAL|IMPERSONATION|OTHER", "details": "até 1000" }
+Sucesso: 204. Erros: 1002 - Você já tem uma denúncia em aberto para esse alvo.
+
+POST   /profiles/[username]/block          (aceita organization_id)
+DELETE /profiles/[username]/block
+GET    /user/profile/blocks?page=0&limit=20&organization_id=
+Bloquear desfaz o seguimento nos dois sentidos; um não vê nem interage com as postagens do outro, e quem
+foi bloqueado não segue nem encontra o perfil.
+
+POST   /posts/[id]/seen
+POST   /posts/seen                          { "post_ids": ["1", "2"] }   (até 100)
+GET    /user/profile/history?page=0&limit=20    -> [ { "seen_at": "...", "post": Postagem } ]
+DELETE /user/profile/history
+DELETE /user/profile/history/[post_id]
+As postagens dos feeds trazem "seen": true/false.
+
+DELETE /user/me    { "password": "..." }   (pode pedir o erro 3)
+Apaga a conta, o perfil e o conteúdo (postagens com respostas viram um marcador vazio).
+  - O convite que você usou volta a ficar livre.
+  - Seus convites são revogados: quem você convidou precisa de um novo (erro 1003 no login).
+  - Toda a sua árvore de convidados é deslogada.
+Sucesso (200): { "success": true, "message_code": "ACCOUNT_DELETED", "message": "" }
+Erros: 15 - conta suspensa/banida · 1001 - senha incorreta · 1002 - apague suas comunidades antes ·
+       1003 - apague as organizações em que você é o único dono antes
+
+
+==========================================================================
+3.14 INTERESSES (TELEMETRIA)
+==========================================================================
+A API registra, só para o perfil pessoal (nunca ações como organização), sinais do que a pessoa gosta.
+Obrigatório (o que a plataforma já salva no banco; sem opção de desligar):
+  - curtir/descurtir, comentar, repostar, citar, publicar em comunidade, criar evento;
+  - votar em enquete (nunca a opção escolhida), confirmar presença em evento;
+  - seguir, melhor amigo, reconhecimentos e comentários neles;
+  - criar e entrar em comunidade;
+  - bloquear e denunciar (sinais negativos).
+  As postagens vistas continuam no histórico (3.13), sem cópia aqui.
+Opcional (só a telemetria guarda; ligado até você desligar em PATCH /user/me/privacy):
+  telemetry_post_opens         abrir a página de uma postagem
+  telemetry_comment_opens      abrir comentários
+  telemetry_profile_views      visitar perfis
+  telemetry_community_views    visitar comunidades
+Visualizações contam no máximo 1 por hora por alvo. Desligar uma flag apaga o que ela já registrou.
+Não guarda IP, aparelho, localização, textos, buscas nem a opção votada.
+Desfazer (descurtir, deixar de seguir, sair, cancelar presença) apaga o sinal; bloquear troca tudo sobre o
+perfil bloqueado por um sinal negativo; limpar o histórico apaga as aberturas de postagens. Sinais com mais de 180 dias são apagados.
+
+GET /user/me/interests
+Sucesso (200): { "retention_days": 180,
+  "authors": [ { "name": "bia", "score": 8.5 } ], "communities": [ ... ], "post_types": [ ... ] }
+Até 20 por lista; um sinal perde metade do peso a cada 30 dias.
+
+DELETE /user/me/interests      Apaga tudo, inclusive a navegação (204).
+
+NAVEGAÇÃO (abrir, fechar e tempo de permanência; exige perfil)
+POST /telemetry/open         a pessoa abriu o alvo
+POST /telemetry/close        a pessoa fechou o alvo
+POST /telemetry/heartbeat    a cada 10 s, com tudo o que continua visível (postagens na tela, canal, comunidade...)
+  { "items": [
+      { "type": "page", "name": "settings/privacy" },     // a-z 0-9 _ - /, até 64; identificador fixo da tela
+      { "type": "post", "target_id": 123 },
+      { "type": "profile", "name": "bia" },
+      { "type": "community", "name": "go" },
+      { "type": "community_channel", "target_id": 456 }
+  ] }                                                      // de 1 a 50 itens
+Sucesso (204), mesmo quando um alvo não existe ou não é visível (ele só é ignorado).
+Um heartbeat do mesmo alvo com menos de 8 s do anterior é ignorado.
+Com "organization_id" (corpo ou query) nada é registrado.
+Cada registro guarda perfil, evento, tipo, alvo e data; é apagado após 180 dias. Desligar telemetry_activity
+para e apaga tudo; limpar o histórico apaga os registros de postagens.
+
+--------------------------------------------------------------------------
+3.15 HAUZ COMO PROVEDOR OAUTH2 ("Entrar com Hauz")
+--------------------------------------------------------------------------
+Authorization code com PKCE S256 obrigatório (RFC 6749, 7636), bearer tokens (6750), revogação (7009),
+metadados em GET /.well-known/oauth-authorization-server (8414; na raiz, fora de /api/v1) e "iss" na
+resposta (9207). Rotas abaixo de /api/v1.
+
+ESCOPOS (separados por espaço)
+  identify       "sub": ID único e permanente da conta. Sempre incluído.
+  profile        perfil público: preferred_username, name, bio, pronoun, verification
+  email          email, email_verified
+  communities    comunidades NÃO privadas em que a conta é membro, os canais que um visitante logado
+                 vê e as postagens deles
+Nenhum escopo lê comunidades privadas, canais ocultos ao cargo de convidado nem mensagens diretas,
+e nenhum escreve nada. Um access token nunca vale como sessão nas demais rotas.
+
+APPS (cookie de sessão; criar exige perfil; até 10 por conta, contando os apagados)
+POST   /oauth2/apps          { "username", "name", "confidential", "redirect_uris": [], "description"?, "website"? }
+                             201 { "app": {"client_id", ...}, "client_secret"? }  (secret só aparece uma vez)
+                             username: 3 a 30 letras, números ou "_"; NUNCA muda nem é reutilizado, mesmo
+                             com o app apagado. Os usernames de apps são separados dos de perfis.
+                             confidential: true para apps com servidor; false para SPA/celular (sem secret).
+                             redirect_uris: https, http só em localhost/127.0.0.1/[::1], ou esquema em
+                             domínio reverso (com.exemplo.app:/cb). Comparação exata (em 127.0.0.1/[::1]
+                             a porta pode variar).
+GET    /oauth2/apps  e  /oauth2/apps/:id
+PATCH  /oauth2/apps/:id      name, description, website, redirect_uris
+DELETE /oauth2/apps/:id      204; revoga todas as autorizações e tokens
+POST   /oauth2/apps/:id/secret   { "client_secret" }; o anterior para de valer
+Erros: 1001 username inválido, 1002 username em uso, 1003 campo imutável, 1004 redirect_uri inválida,
+       1005 limite de apps, 1006 app não existe, 1007 app público não tem secret
+
+CONSENTIMENTO
+O app manda o navegador para a página do site (authorization_endpoint, padrão https://DOMAIN/oauth2/authorize)
+com response_type=code, client_id, redirect_uri, scope, state, code_challenge, code_challenge_method=S256.
+A página (com o usuário logado) usa:
+GET  /oauth2/authorize?<mesmos parâmetros>
+     200 { "app": {...}, "scopes": [], "redirect_uri", "granted": [] }   mostrar a tela
+     200 { "redirect_to" }                                              pedido inválido: navegar para lá
+POST /oauth2/authorize  (Content-Type: application/json) { <mesmos parâmetros>, "approve": true|false }
+     200 { "redirect_to" }   redirect_uri com code, state e iss, ou com error=access_denied
+Erros: 1001 client_id inválido, 1002 redirect_uri não cadastrada (nunca redirecionar).
+O código vale 5 minutos e uma única vez.
+
+TOKENS (application/x-www-form-urlencoded; erros no formato {"error": "..."} da RFC 6749)
+Autenticação do app: HTTP Basic, ou client_id + client_secret no corpo; app público só client_id.
+POST /oauth2/token   grant_type=authorization_code, code, redirect_uri (se foi enviado), code_verifier
+POST /oauth2/token   grant_type=refresh_token, refresh_token, scope? (só para reduzir)
+     200 { "access_token", "token_type": "Bearer", "expires_in": 3600, "refresh_token", "scope" }
+     O refresh token vale 90 dias e é trocado a cada uso; reusar um antigo (ou um código) derruba
+     todos os tokens daquela autorização.
+POST /oauth2/revoke  token=...   200
+
+RECURSOS (Authorization: Bearer <access_token>)
+GET /oauth2/userinfo                  { "sub": "123...", ...conforme os escopos }
+GET /oauth2/communities               [ { "name", "description", "channels": [ {"id","name"} ] } ]
+GET /oauth2/communities/:name/channels/:id/posts?page=&limit=   postagens, mais novas primeiro
+    404 (código 9) se o canal não existe OU o app não pode vê-lo.
+
+CORS
+token, revoke, userinfo, communities (e as postagens) e os metadados aceitam qualquer origem, sem
+credenciais (cookies). Uma SPA em outro domínio pode usá-los como app público. As demais rotas da API,
+inclusive authorize e apps, continuam sem CORS.
+
+CONTA
+GET    /user/me/apps        apps autorizados (client_id, username, name, website, scope, datas)
+DELETE /user/me/apps/:id    revoga o app (204)
+Trocar a senha ou encerrar sessões não revoga apps.
+
+--------------------------------------------------------------------------
+                 4. CONFIGURAÇÃO DO SERVIDOR (.env)
+--------------------------------------------------------------------------
+DATABASE_URL                 Postgres (obrigatório)
+DOMAIN                       Domínio do site; padrão do WebAuthn
+PLATFORM_OWNER_EMAIL         Conta (com e-mail verificado) promovida a Dono ao iniciar a API
+PROD                         Produção é o padrão: cookies Secure e a API não sobe sem TURNSTILE_SECRET_KEY,
+                             SECRETS_KEY, RESEND_API_KEY, EMAIL_FROM e EMAIL_VERIFY_URL. "false" só em desenvolvimento.
+SECRETS_KEY                  64 caracteres hex. Cifra no banco os secrets do webhook do GitHub. Não a perca
+                             nem troque: as integrações existentes deixam de funcionar.
+RESEND_API_KEY               Envio de e-mail pela API do Resend. Sem ela, em desenvolvimento, vai só para o log.
+EMAIL_FROM                   Remetente, em domínio verificado no Resend. Ex.: Hauz <nao-responda@hauz.dev>
+EMAIL_VERIFICATION_REQUIRED  "false" dispensa a confirmação de e-mail: nada é enviado, contas não verificadas
+                             entram e pedem selo, o cadastro responde "ACCOUNT_CREATED" e RESEND_API_KEY, EMAIL_FROM e
+                             EMAIL_VERIFY_URL deixam de ser obrigatórias. Padrão: ligada.
+PASSWORD_RESET_URL           Página do site que recebe ?token= e chama /user/account/password/reset.
+                             Sem ela, o e-mail de recuperação de senha não é enviado.
+EMAIL_VERIFY_URL             Página do site que recebe ?token= e chama /user/account/email/verify
+TRUSTED_PROXIES              IPs/CIDRs do proxy reverso ou CDN, separados por vírgula. Obrigatório atrás de
+                             proxy: sem isso os limites por IP viram um limite global.
+REDIS_URL                    Padrão: redis://localhost:6379/0. Guarda os req_id de captcha/OTP/passkey.
+PENDING_SECRET               64 caracteres hex (openssl rand -hex 32). Cifra os req_id no Redis.
+                             Sem ela, reiniciar a API invalida os req_id pendentes.
+TURNSTILE_SECRET_KEY         Ativa o captcha (Cloudflare Turnstile). Sem ela (só com PROD=false), o erro 2 nunca acontece.
+PLAY_INTEGRITY_CREDENTIALS   JSON da conta de serviço do Google (ou caminho do arquivo) que decodifica tokens do
+                             Play Integrity. Sem ela, em produção, o app Android não passa do captcha;
+                             com PROD=false a verificação fica desativada e qualquer token vale.
+PLAY_INTEGRITY_PACKAGE       Pacote do app Android (padrão: dev.hauz.mobile)
+RATELIMIT_DISABLED           "true" desliga o ratelimit (só para desenvolvimento/testes). Os contadores
+                             ficam no Redis; se ele cair, cada instância conta em memória.
+WEBAUTHN_RP_ID               Domínio das passkeys (padrão: DOMAIN)
+WEBAUTHN_ORIGINS             Origens aceitas, separadas por vírgula (padrão: https://DOMAIN)
+                             Em produção, escritas (POST, PUT, PATCH, DELETE) com cabeçalho Origin só são
+                             aceitas da própria API, do DOMAIN ou destas origens (senão erro 12, HTTP 403).
+OAUTH2_ISSUER                URL pública da API como provedor OAuth2 (padrão: https://DOMAIN)
+OAUTH2_AUTHORIZE_URL         Página de consentimento do site (padrão: OAUTH2_ISSUER + /oauth2/authorize)
+OAUTH_GITHUB_CLIENT_ID       \
+OAUTH_GITHUB_CLIENT_SECRET    > OAuth2 do GitHub
+OAUTH_GITHUB_REDIRECT_URL    /  (deve levar para GET /api/v1/user/account/github/login)
+OAUTH_GOOGLE_CLIENT_ID       \
+OAUTH_GOOGLE_CLIENT_SECRET    > OAuth2 do Google
+OAUTH_GOOGLE_REDIRECT_URL    /
